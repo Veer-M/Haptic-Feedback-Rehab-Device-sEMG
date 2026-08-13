@@ -1,0 +1,45 @@
+dev notes
+
+moved from arduino to a pi mainly to get more processing headroom for the classifier and higher sample rate (200hz vs the old 100hz on the uno). pi has no onboard adc though so added an mcp3008 over spi, same 0-3.3v range as the myoware output so no scaling issues there, added a third channel off the same adc for battery sense through a divider since we're running off a single 18650 now instead of usb power
+
+filter chain per channel: despike -> 2-stage highpass (drift/motion artifact) -> notch (60hz) -> rectify -> kalman envelope tracker. swapped the plain moving average for the kalman filter after noticing the fixed window was lagging noticeably behind fast contraction onsets, maybe 40-50ms extra on top of everything else, and that adds up against the <500ms latency budget from the original study. kalman tightens up on its own during clean holds so it doesn't need the window size hand tuned per person
+
+added an adaptive baseline tracker on top because the flat threshold from calibration was drifting out from under us over a longer wear session, mostly electrode impedance creeping up as the gel dries out a bit. it only nudges the floor estimate when the signal already looks like rest so a real sustained contraction doesn't drag the "rest" floor up with it
+
+the classifier now runs on 7 features instead of 4 (added iemg, willison amplitude, slope sign changes on top of rms/mav/waveform length/zero crossings), didn't rigorously ablation test whether all of them are pulling weight, feature_importance() in classifier.py will dump the learned weights if you want to check. wouldn't be shocked if 2-3 of them turn out mostly redundant
+
+replaced the simple if-active-if-not logic with an actual state machine (activation_state.py) after getting tired of the motor chattering on marginal contractions right at the threshold boundary. rising has a short confirm delay, falling has a longer one on purpose, cutting feedback too eagerly mid-contraction felt worse in testing than a slightly delayed onset
+
+winner-take-all between biceps/triceps still copied from the original design, simultaneous activation favors whichever channel has the higher envelope right now
+
+pwm duty range floor is 0.30 because anything lower and the lra doesn't really move, matches what we found testing motors directly. added a crude thermal guard on top, if duty's been pinned above 70% for more than ~4s it forces a brief dip before letting full intensity back, driver transistor was getting warm to the touch during long sustained-hold tests
+
+still using hardware pwm via pigpio instead of software pwm, jitter was noticeably worse with just RPi.GPIO especially under any cpu load
+
+watchdog now runs on its own thread instead of being folded into the main sampling loop, didn't want a flatline check adding branches to the hot path that's supposed to stay tight for latency reasons. it just polls a shared status object a few times a second
+
+calibration now blends with the previous session's MVC instead of overwriting cold every time, one session's MVC estimate on its own is noisier than expected especially if someone's arm position wasn't quite the same as last time. also added a signal quality preflight check since we wasted a full calibration session once on an electrode that had come loose without anyone noticing until the numbers came out garbage
+
+things left to do:
+- classifier is still trained fresh each calibration session rather than pooling across days, the blending only covers mvc/threshold right now not the classifier weights themselves
+- no proper handling if pigpiod isn't running, just crashes with the pigpio connection error, should add a clearer message on startup
+- mode button is wired but main.py doesn't read it yet, was going to use it to toggle continuous/pulsed live instead of only via cli arg
+- battery percentage estimate is a straight linear voltage map, li-ion discharge curve isn't linear so it'll read overly pessimistic in the low-battery range, should switch to a proper lookup table at some point
+- log rotation works but nothing ever cleans up old rotated files, will eventually fill the sd card on a device left running for weeks
+
+--- moved to 3 motors / nerve routing ---
+
+switched from one motor per muscle to three motor sites on the forearm (radial/median/ulnar, roughly following where those nerves actually run close to skin) after realizing one motor per muscle wasn't giving any spatial information at all, just "left arm bicep buzz" vs "left arm tricep buzz" on two separate motors that could've been mounted anywhere. having biceps and triceps each drive two of the three sites, sharing the middle one, means both intensity AND rough location get carried by the vibration now, which is a lot closer to what real proprioceptive feedback would actually convey
+
+routing itself lives in its own file (nerve_routing.py) instead of being folded into main.py or haptic_driver.py, wanted it isolated and easy to test on its own since it's the part most likely to need retuning per person. someone with more triceps than biceps sensitivity (or vice versa) might want the min_drive floor or fusion mode adjusted without touching anything else
+
+median fusion defaults to a soft-or combine instead of just summing biceps+triceps intensity. plain sum clips to 1.0 too abruptly right around the point where both muscles are moderately active together, soft-or saturates more gradually and still degrades sensibly back to roughly the single-muscle value if only one side is contributing. added --fusion max and --fusion sum_clamped as cli overrides in case soft-or ends up feeling wrong on someone, haven't done enough testing across different people to be confident soft-or is universally the right call
+
+the pi genuinely only has 2 hardware pwm channels (PWM0/PWM1), so the third motor (ulnar) had to go on pigpio's software pwm. gave median one of the two hardware channels since it's driven more often than either side motor over a session (fires whenever ANY muscle activates), radial got the other hardware channel more or less arbitrarily since there wasn't a strong reason to prefer it over ulnar, could just as easily have gone the other way
+
+had to drop the old winner-take-all logic (biceps vs triceps compete for one shared motor when both active) since it doesn't apply anymore, with three dedicated sites there's no single motor being fought over except median, and that's handled by the fusion function now instead of a hard exclusivity rule. simpler than the old approach honestly
+
+things left to do (in addition to the earlier list):
+- haven't tried the "max" or "sum_clamped" fusion modes on an actual person yet, only tested the math in isolation
+- min_drive floor (0.05) is a single global constant right now, might make sense per-motor if one site turns out noisier than the others in practice
+- no way to remap which nerve site gets driven by which muscle without editing nerve_routing.py directly, could expose that in config.py as an explicit table instead of hardcoding the ulnar=biceps/radial=triceps assignment in the route() method

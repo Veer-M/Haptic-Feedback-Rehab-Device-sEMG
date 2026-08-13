@@ -1,0 +1,15 @@
+[Unit]
+Description=sEMG haptic feedback sleeve
+After=pigpiod.service
+Requires=pigpiod.service
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/sleeve-haptic
+ExecStart=/usr/bin/python3 /home/pi/sleeve-haptic/main.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
